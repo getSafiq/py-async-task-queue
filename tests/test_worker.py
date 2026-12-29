@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
+
+import pytest
 
 from taskqueue.broker import RedisBroker
 from taskqueue.client import TaskQueue
@@ -136,3 +141,76 @@ async def test_periodic_job_enqueuing(broker: RedisBroker) -> None:
     assert res["periodic_fired"] == 1
     stats = await broker.get_stats()
     assert stats.ready == 1
+
+
+async def test_cron_job_fires_once_per_due_slot(broker: RedisBroker) -> None:
+    scheduler = TaskScheduler(broker)
+    hour = datetime(2026, 3, 9, 10, tzinfo=UTC)
+    with patch("taskqueue.scheduler.datetime") as clock:
+        clock.now.return_value = hour - timedelta(seconds=1)
+        job = scheduler.add_periodic_job(
+            name="reports", task_name="demo.echo", cron="0 * * * *", queue="reports", args=["hi"]
+        )
+        clock.now.assert_called_once_with(UTC)
+        assert job.next_run_ts == hour.timestamp()
+        assert (await scheduler.tick())["periodic_fired"] == 0
+
+        clock.now.return_value = hour
+        assert (await scheduler.tick())["periodic_fired"] == 1
+        assert job.last_enqueued_ts == hour.timestamp()
+        assert (await scheduler.tick())["periodic_fired"] == 0
+        record = await broker.claim_next(["reports"], "worker")
+        assert record is not None and record.name == "demo.echo"
+        assert record.args == ["hi"]
+
+        # Resume late. Enqueue once, then return to the hour rather than drifting.
+        clock.now.return_value = hour + timedelta(hours=3, minutes=12)
+        assert (await scheduler.tick())["periodic_fired"] == 1
+        assert (await scheduler.tick())["periodic_fired"] == 0
+        clock.now.return_value = hour + timedelta(hours=4)
+        assert (await scheduler.tick())["periodic_fired"] == 1
+
+
+async def test_failed_enqueue_keeps_cron_job_due(broker: RedisBroker) -> None:
+    scheduler = TaskScheduler(broker)
+    friday = datetime(2026, 3, 6, 9, tzinfo=UTC)
+    with patch("taskqueue.scheduler.datetime") as clock:
+        clock.now.return_value = friday
+        job = scheduler.add_periodic_job(name="daily", task_name="demo.echo", cron="0 9 * * 1-5")
+        monday = friday + timedelta(days=3)
+        assert job.next_run_ts == monday.timestamp()
+        clock.now.return_value = monday
+        with (
+            patch.object(broker, "enqueue", side_effect=ConnectionError),
+            pytest.raises(ConnectionError),
+        ):
+            await scheduler.tick()
+        assert job.last_enqueued_ts == 0
+        assert job.next_run_ts == monday.timestamp()
+        assert (await scheduler.tick())["periodic_fired"] == 1
+
+
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        {},
+        {"interval_seconds": 0},
+        {"cron": "0 * * *"},
+        {"cron": "60 * * * *"},
+        {"interval_seconds": 1, "cron": "0 * * * *"},
+    ],
+)
+async def test_invalid_periodic_schedule(broker: RedisBroker, schedule: dict) -> None:
+    scheduler = TaskScheduler(broker)
+    with pytest.raises(ValueError):
+        scheduler.add_periodic_job(name="reports", task_name="demo.echo", **schedule)
+    assert scheduler.periodic_jobs == []
+
+
+async def test_cron_dependency_is_optional_for_interval_jobs(broker: RedisBroker) -> None:
+    scheduler = TaskScheduler(broker)
+    with patch.dict(sys.modules, croniter=None):
+        with pytest.raises(ImportError, match=r"py-async-task-queue\[cron\]"):
+            scheduler.add_periodic_job(name="reports", task_name="demo.echo", cron="0 * * * *")
+        scheduler.add_periodic_job(name="cleanup", task_name="demo.echo", interval_seconds=10)
+        assert (await scheduler.tick())["periodic_fired"] == 1

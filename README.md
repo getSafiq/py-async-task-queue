@@ -33,7 +33,7 @@ A lightweight, production-minded **Redis-backed distributed async task queue** f
 ## Features
 
 - **Priority queues** (`LOW`, `NORMAL`, `HIGH`, `CRITICAL`, or any integer priority) backed by Redis Sorted Sets
-- **Delayed & scheduled execution** with a dedicated background promoter (`TaskScheduler`) and periodic interval jobs
+- **Delayed & scheduled execution** with a dedicated background promoter (`TaskScheduler`), fixed intervals and optional UTC cron schedules
 - **Exponential backoff with full jitter** and configurable `max_retries`
 - **Dead-letter queue (DLQ)** with one-click dashboard and API replay
 - **Visibility-timeout crash recovery** to reclaim tasks from crashed workers
@@ -131,6 +131,29 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+### Periodic jobs
+
+Register jobs on the scheduler that will run them. Fixed intervals work with the base install.
+For five-field cron expressions (minute, hour, day of month, month, day of week), install
+`pip install -e ".[cron]"` from the project directory.
+
+```python
+from taskqueue import TaskScheduler
+
+
+async def run_scheduler(broker):
+    scheduler = TaskScheduler(broker)
+    scheduler.add_periodic_job(name="cleanup", task_name="cache.clean", interval_seconds=600)
+    scheduler.add_periodic_job(name="reports", task_name="reports.build", cron="0 9 * * 1-5")
+    await scheduler.run_forever()
+```
+
+Choose exactly one schedule per job. The cleanup runs on the first tick and then every
+ten minutes. The report first runs at the next weekday 09:00 UTC after registration.
+If the scheduler misses several occurrences, it enqueues one task when it resumes and
+returns to the original schedule. Job definitions live in memory, so register them again
+when the scheduler starts.
+
 ### REST API Reference
 
 | Method | Endpoint | Description |
@@ -206,7 +229,6 @@ py-async-task-queue/
 
 ## Roadmap
 
-- Cron expression parser for `TaskScheduler` periodic jobs
 - Task result TTL & automatic key compaction
 - WebSocket push updates for the HTML dashboard
 - Optional OpenTelemetry tracing middleware
