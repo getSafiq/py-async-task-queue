@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     heartbeat_interval_seconds: float = Field(default=5.0, gt=0.0)
     heartbeat_ttl_seconds: int = Field(default=15, ge=5)
     idempotency_ttl_seconds: int = Field(default=3600, ge=1)
+    result_ttl_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        description="TTL (seconds) for finished task records; None keeps them forever",
+    )
     log_level: str = Field(default="INFO")
     api_host: str = Field(default="0.0.0.0")
     api_port: int = Field(default=8000, ge=1, le=65535)
