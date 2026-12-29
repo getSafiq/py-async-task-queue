@@ -150,7 +150,10 @@ class RedisBroker:
         record.updated_at = now
         pipe = self.redis.pipeline(transaction=True)
         pipe.zrem(self._processing_key(record.queue), record.id)
-        pipe.set(self._task_key(record.id), record.model_dump_json())
+        task_key = self._task_key(record.id)
+        pipe.set(task_key, record.model_dump_json())
+        if self.settings.result_ttl_seconds is not None:
+            pipe.expire(task_key, self.settings.result_ttl_seconds)
         await pipe.execute()
         return record
 
@@ -302,8 +305,10 @@ class RedisBroker:
             return []
         raw_values = await self.redis.mget([self._task_key(tid) for tid in task_ids])
         records: list[TaskRecord] = []
-        for raw in raw_values:
+        expired_ids: list[str] = []
+        for task_id, raw in zip(task_ids, raw_values, strict=True):
             if not raw:
+                expired_ids.append(task_id)
                 continue
             rec = TaskRecord.model_validate_json(raw)
             if status is not None and rec.status != status:
@@ -311,6 +316,10 @@ class RedisBroker:
             if queue is not None and rec.queue != queue:
                 continue
             records.append(rec)
+        if expired_ids:
+            # Finished records expire from Redis on their own; drop their IDs from
+            # the index so it does not grow forever.
+            await self.redis.zrem(self._task_index_key(), *expired_ids)
         return records[offset : offset + limit]
 
     async def record_heartbeat(self, heartbeat: WorkerHeartbeat) -> None:

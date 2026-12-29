@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 from taskqueue.broker import RedisBroker
+from taskqueue.config import Settings
 from taskqueue.models import Priority, TaskRecord, TaskStatus, WorkerHeartbeat
 
 
@@ -72,6 +73,46 @@ async def test_reclaim_stale_processing_task(broker: RedisBroker) -> None:
     reclaimed_task = await broker.claim_next(["default"], "healthy-worker")
     assert reclaimed_task is not None and reclaimed_task.id == rec.id
     assert reclaimed_task.attempt == 2
+
+
+async def test_ack_success_sets_result_ttl_when_configured(broker: RedisBroker) -> None:
+    assert Settings().result_ttl_seconds is None
+    assert Settings(result_ttl_seconds=30).result_ttl_seconds == 30
+
+    # Without the setting, finished records stay in Redis indefinitely.
+    rec = await broker.enqueue(TaskRecord(name="keep-forever"))
+    claimed = await broker.claim_next(["default"], "w1")
+    assert claimed is not None and claimed.id == rec.id
+    await broker.ack_success(claimed, {"ok": True})
+    assert await broker.redis.ttl(broker._task_key(rec.id)) == -1
+
+    # With the setting, ack_success applies the TTL to the finished record.
+    ttl_broker = RedisBroker(
+        broker.redis, broker.settings.model_copy(update={"result_ttl_seconds": 60})
+    )
+    rec2 = await ttl_broker.enqueue(TaskRecord(name="expire-eventually"))
+    claimed2 = await ttl_broker.claim_next(["default"], "w2")
+    assert claimed2 is not None and claimed2.id == rec2.id
+    finished = await ttl_broker.ack_success(claimed2, {"ok": True})
+    assert finished.status == TaskStatus.SUCCEEDED
+
+    ttl = await ttl_broker.redis.ttl(ttl_broker._task_key(rec2.id))
+    assert 0 < ttl <= 60
+    stored = await ttl_broker.get_task(rec2.id)
+    assert stored is not None and stored.result == {"ok": True}
+
+
+async def test_list_tasks_prunes_expired_result_ids_from_index(broker: RedisBroker) -> None:
+    expired = await broker.enqueue(TaskRecord(name="expired"))
+    live = await broker.enqueue(TaskRecord(name="live"))
+
+    # Simulate Redis expiring the finished record's key.
+    assert await broker.redis.delete(broker._task_key(expired.id)) == 1
+
+    tasks = await broker.list_tasks()
+    assert [task.id for task in tasks] == [live.id]
+    assert await broker.redis.zscore(broker._task_index_key(), expired.id) is None
+    assert await broker.redis.zscore(broker._task_index_key(), live.id) is not None
 
 
 async def test_worker_heartbeats(broker: RedisBroker) -> None:
