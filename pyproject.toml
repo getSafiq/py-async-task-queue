@@ -21,7 +21,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+cron = ["croniter>=6.0"]
 dev = [
+  "croniter>=6.0",
   "fakeredis>=2.25.0",
   "httpx>=0.27.0",
   "pytest>=8.3.0",
