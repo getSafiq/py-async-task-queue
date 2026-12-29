@@ -1,0 +1,41 @@
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  dashboard:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      TASKQUEUE_REDIS_URL: redis://redis:6379/0
+      TASKQUEUE_LOG_LEVEL: INFO
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["taskqueue", "dashboard", "--host", "0.0.0.0", "--port", "8000"]
+
+  worker:
+    build: .
+    environment:
+      TASKQUEUE_REDIS_URL: redis://redis:6379/0
+      TASKQUEUE_WORKER_CONCURRENCY: "8"
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["taskqueue", "worker", "--queues", "default"]
+
+  scheduler:
+    build: .
+    environment:
+      TASKQUEUE_REDIS_URL: redis://redis:6379/0
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["taskqueue", "scheduler"]
